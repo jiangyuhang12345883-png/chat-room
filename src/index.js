@@ -9,6 +9,17 @@ const ALLOWED_DOMAIN = "@yuhang.dpdns.org";
 // ⚠️ 4. Cloud Mail 基础地址
 const CLOUD_MAIL_BASE = "https://mail.yuhang.dpdns.org";
 
+// ⚠️ 5. 允许上传的文件类型
+const ALLOWED_MIME_TYPES = {
+  "image/webp": "webp",
+  "application/pdf": "pdf",
+  "image/png": "png",
+  "image/jpeg": "jpg",
+};
+
+// ⚠️ 6. 单文件大小上限（字节），这里 10MB
+const MAX_FILE_SIZE = 10 * 1024 * 1024;
+
 // 统一 JSON 响应
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -34,23 +45,14 @@ function extractToken(obj) {
 }
 
 // 验证 Cloud Mail token —— 真实校验
-// endpoint: /api/account/list，Authorization 裸 token（实测确认）
-// 同时检查 HTTP 状态 + body.code，兼容 Cloud Mail 用 HTTP 200 包装业务错误
 async function verifyCloudMailToken(token) {
   try {
     const res = await fetch(`${CLOUD_MAIL_BASE}/api/account/list`, {
       headers: { Authorization: token },
     });
-
     if (!res.ok) return false;
-
     let body;
-    try {
-      body = await res.json();
-    } catch {
-      return false;
-    }
-
+    try { body = await res.json(); } catch { return false; }
     if (body && body.code === 200) return true;
     return false;
   } catch {
@@ -63,19 +65,14 @@ export class ChatRoom extends DurableObject {
     if (request.headers.get("Upgrade") !== "websocket") {
       return new Response("Expected WebSocket", { status: 426 });
     }
-
     const email = request.headers.get("x-user-email");
     if (!email) {
       return new Response("Unauthorized", { status: 401 });
     }
-
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
-
     this.ctx.acceptWebSocket(server);
-
     server.serializeAttachment({ email, lastMsgTime: 0 });
-
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -89,35 +86,45 @@ export class ChatRoom extends DurableObject {
     ws.serializeAttachment(session);
 
     if (typeof message !== "string") return;
-    const text = message.slice(0, 500);
-    if (!text.trim()) return;
 
-    const payload = JSON.stringify({
-      name: session.email.split("@")[0],
-      email: session.email,
-      text,
-      ts: now,
-    });
+    let parsed;
+    try { parsed = JSON.parse(message); } catch { parsed = null; }
+
+    let payload;
+
+    if (parsed && parsed.type === "file") {
+      payload = JSON.stringify({
+        type: "file",
+        name: session.email.split("@")[0],
+        email: session.email,
+        fileId: parsed.fileId,
+        fileName: parsed.fileName,
+        fileType: parsed.fileType,
+        fileSize: parsed.fileSize,
+        ts: now,
+      });
+    } else {
+      const text = message.slice(0, 500);
+      if (!text.trim()) return;
+      payload = JSON.stringify({
+        type: "text",
+        name: session.email.split("@")[0],
+        email: session.email,
+        text,
+        ts: now,
+      });
+    }
 
     const allSockets = this.ctx.getWebSockets();
     for (const conn of allSockets) {
       if (conn.readyState === 1) {
-        try {
-          conn.send(payload);
-        } catch {
-          // 忽略
-        }
+        try { conn.send(payload); } catch {}
       }
     }
   }
 
-  async webSocketClose(ws, code, reason, wasClean) {
-    // 无需再 close
-  }
-
-  async webSocketError(ws) {
-    // 自动清理
-  }
+  async webSocketClose(ws, code, reason, wasClean) {}
+  async webSocketError(ws) {}
 }
 
 export default {
@@ -132,10 +139,7 @@ export default {
         const password = body.password;
 
         if (!email || !password || !email.toLowerCase().endsWith(ALLOWED_DOMAIN.toLowerCase())) {
-          return json(
-            { success: false, msg: `请使用 ${ALLOWED_DOMAIN} 结尾的邮箱登录` },
-            400
-          );
+          return json({ success: false, msg: `请使用 ${ALLOWED_DOMAIN} 结尾的邮箱登录` }, 400);
         }
 
         const mailRes = await fetch(CLOUD_MAIL_API, {
@@ -145,48 +149,112 @@ export default {
         });
 
         const rawText = await mailRes.text();
-        console.log("MAIL STATUS:", mailRes.status);
-
         let mailData = {};
-        try {
-          mailData = JSON.parse(rawText);
-        } catch {
-          mailData = {};
-        }
+        try { mailData = JSON.parse(rawText); } catch { mailData = {}; }
 
         const token = extractToken(mailData);
-        // 只认实测确认的成功码，不再为"无 code"留后门
         const bizOk = mailData?.code === 200;
 
         if (mailRes.ok && token && bizOk) {
-          return json({
-            success: true,
-            token,
-            email: email.toLowerCase(),
-          });
+          return json({ success: true, token, email: email.toLowerCase() });
         } else {
           const bizMsg = mailData?.message || mailData?.msg || "账号或密码错误";
           return json({ success: false, msg: bizMsg }, 401);
         }
       } catch (err) {
-        console.log("VERIFY ERROR:", err.message);
         return json({ success: false, msg: "验证服务器异常" }, 500);
       }
     }
 
-    // ========== token 有效性探测（自动重连用） ==========
+    // ========== token 有效性探测 ==========
     if (url.pathname === "/api/check-token" && request.method === "POST") {
       try {
         const body = await request.json();
         const token = body.token;
-        if (!token || typeof token !== "string") {
-          return json({ valid: false }, 401);
-        }
-
+        if (!token || typeof token !== "string") return json({ valid: false }, 401);
         const ok = await verifyCloudMailToken(token);
         return ok ? json({ valid: true }) : json({ valid: false }, 401);
       } catch {
         return json({ valid: false }, 400);
+      }
+    }
+
+    // ========== 文件上传接口 ==========
+    if (url.pathname === "/api/upload" && request.method === "POST") {
+      try {
+        const token = request.headers.get("x-auth-token");
+        const email = request.headers.get("x-user-email");
+
+        if (!token || !email) return json({ success: false, msg: "缺少认证信息" }, 401);
+        if (!email.toLowerCase().endsWith(ALLOWED_DOMAIN.toLowerCase())) {
+          return json({ success: false, msg: `仅支持 ${ALLOWED_DOMAIN} 结尾的邮箱` }, 400);
+        }
+
+        const isValid = await verifyCloudMailToken(token);
+        if (!isValid) return json({ success: false, msg: "登录已过期，请重新登录" }, 401);
+
+        const formData = await request.formData();
+        const file = formData.get("file");
+
+        if (!file || !(file instanceof File)) {
+          return json({ success: false, msg: "未找到上传文件" }, 400);
+        }
+        if (file.size > MAX_FILE_SIZE) {
+          return json({ success: false, msg: `文件超过 ${MAX_FILE_SIZE / 1024 / 1024}MB 限制` }, 413);
+        }
+
+        const ext = ALLOWED_MIME_TYPES[file.type];
+        if (!ext) {
+          return json({ success: false, msg: "仅支持 WebP、PDF、PNG、JPG 文件" }, 400);
+        }
+
+        if (!env.FILES) {
+          return json({ success: false, msg: "服务器未配置文件存储（请绑定 R2 bucket: FILES）" }, 500);
+        }
+
+        const fileId = crypto.randomUUID() + "." + ext;
+        const arrayBuffer = await file.arrayBuffer();
+
+        await env.FILES.put(fileId, arrayBuffer, {
+          httpMetadata: { contentType: file.type },
+        });
+
+        return json({
+          success: true,
+          fileId,
+          fileName: file.name || `file.${ext}`,
+          fileType: file.type,
+          fileSize: file.size,
+        });
+      } catch (err) {
+        return json({ success: false, msg: "上传失败：" + err.message }, 500);
+      }
+    }
+
+    // ========== 文件下载/在线预览接口 ==========
+    if (url.pathname.startsWith("/api/file/") && request.method === "GET") {
+      try {
+        if (!env.FILES) return new Response("文件存储未配置", { status: 500 });
+
+        const fileId = url.pathname.slice("/api/file/".length);
+        if (!fileId || fileId.includes("/") || fileId.includes("..")) {
+          return new Response("非法文件 ID", { status: 400 });
+        }
+
+        const obj = await env.FILES.get(fileId);
+        if (!obj) return new Response("文件不存在", { status: 404 });
+
+        const headers = new Headers();
+        obj.writeHttpMetadata(headers);
+        headers.set("Cache-Control", "public, max-age=31536000, immutable");
+        // 关键：inline 让浏览器内联打开（PDF 直接预览，图片直接显示）
+        headers.set("Content-Disposition", "inline");
+        // 允许跨域内嵌预览（可选，按需保留）
+        headers.set("X-Content-Type-Options", "nosniff");
+
+        return new Response(obj.body, { headers });
+      } catch (err) {
+        return new Response("下载失败：" + err.message, { status: 500 });
       }
     }
 
@@ -195,18 +263,13 @@ export default {
       const token = url.searchParams.get("token");
       const email = url.searchParams.get("email");
 
-      if (!token || !email) {
-        return new Response("缺少认证信息", { status: 401 });
-      }
-
+      if (!token || !email) return new Response("缺少认证信息", { status: 401 });
       if (!email.toLowerCase().endsWith(ALLOWED_DOMAIN.toLowerCase())) {
         return new Response(`仅支持 ${ALLOWED_DOMAIN} 结尾的邮箱`, { status: 400 });
       }
 
       const isValid = await verifyCloudMailToken(token);
-      if (!isValid) {
-        return new Response("登录已过期，请重新登录", { status: 401 });
-      }
+      if (!isValid) return new Response("登录已过期，请重新登录", { status: 401 });
 
       const newHeaders = new Headers(request.headers);
       newHeaders.set("x-user-email", email);
@@ -239,10 +302,88 @@ export default {
             #messages { flex: 1; overflow-y: auto; padding: 10px; }
             .msg { margin-bottom: 8px; padding: 8px; background: #1e1e1e; border-radius: 6px; }
             .msg .name { color: #3b82f6; font-weight: bold; margin-right: 6px; }
-            #input-area { display: flex; padding: 10px; border-top: 1px solid #333; }
+            .msg img { max-width: 240px; max-height: 240px; border-radius: 6px; display: block; margin-top: 4px; cursor: zoom-in; }
+            .msg .file-link { color: #3b82f6; text-decoration: underline; word-break: break-all; }
+            .msg .pdf-preview { width: 100%; max-width: 480px; height: 260px; border: 1px solid #333; border-radius: 6px; margin-top: 4px; background: #fff; }
+            #input-area { display: flex; padding: 10px; border-top: 1px solid #333; align-items: center; }
             #chat-input { flex: 1; margin-bottom: 0; }
             #send-btn { width: auto; margin-left: 10px; padding: 10px 15px; }
+            #file-btn { width: auto; margin-left: 10px; padding: 10px 12px; background: #6366f1; }
+            #file-input { display: none; }
             #conn-status { font-size: 12px; }
+            #upload-status { font-size: 12px; color: #f59e0b; margin-left: 8px; }
+
+            /* 全屏预览弹层 */
+            #preview-overlay {
+              display: none;
+              position: fixed;
+              inset: 0;
+              background: rgba(0,0,0,0.92);
+              z-index: 9999;
+              align-items: center;
+              justify-content: center;
+              padding: 20px;
+              box-sizing: border-box;
+            }
+            #preview-overlay.show { display: flex; }
+            #preview-content {
+              max-width: 100%;
+              max-height: 100%;
+              display: flex;
+              align-items: center;
+              justify-content: center;
+            }
+            #preview-content img {
+              max-width: 100%;
+              max-height: 100%;
+              object-fit: contain;
+              border-radius: 6px;
+              background: #000;
+            }
+            #preview-content iframe {
+              width: 90vw;
+              height: 90vh;
+              border: none;
+              border-radius: 6px;
+              background: #fff;
+            }
+            #preview-close {
+              position: fixed;
+              top: 16px;
+              right: 20px;
+              background: rgba(255,255,255,0.15);
+              color: #fff;
+              border: none;
+              border-radius: 50%;
+              width: 40px;
+              height: 40px;
+              font-size: 22px;
+              line-height: 40px;
+              cursor: pointer;
+              z-index: 10000;
+              padding: 0;
+            }
+            #preview-close:hover { background: rgba(255,255,255,0.3); }
+            #preview-toolbar {
+              position: fixed;
+              bottom: 16px;
+              left: 50%;
+              transform: translateX(-50%);
+              display: flex;
+              gap: 10px;
+              z-index: 10000;
+            }
+            #preview-toolbar a, #preview-toolbar button {
+              background: rgba(255,255,255,0.15);
+              color: #fff;
+              border: none;
+              border-radius: 6px;
+              padding: 8px 16px;
+              font-size: 14px;
+              cursor: pointer;
+              text-decoration: none;
+            }
+            #preview-toolbar a:hover, #preview-toolbar button:hover { background: rgba(255,255,255,0.3); }
           </style>
         </head>
         <body>
@@ -262,13 +403,26 @@ export default {
               <div style="display:flex; align-items:center; gap:10px;">
                 <span style="font-weight: bold; color: #3b82f6;">在线聊天室</span>
                 <span id="conn-status" style="color:#9ca3af;">已连接</span>
+                <span id="upload-status"></span>
               </div>
               <button onclick="logout()" style="width: auto; padding: 5px 10px; background: #ef4444; font-size: 13px;">退出登录</button>
             </div>
             <div id="messages"></div>
             <div id="input-area">
               <input id="chat-input" placeholder="输入消息..." autocomplete="off">
+              <button id="file-btn" onclick="document.getElementById('file-input').click()">📎</button>
+              <input type="file" id="file-input" accept="image/webp,application/pdf,image/png,image/jpeg" onchange="handleFileSelect(event)">
               <button id="send-btn" onclick="sendMsg()">发送</button>
+            </div>
+          </div>
+
+          <!-- 全屏预览弹层 -->
+          <div id="preview-overlay">
+            <button id="preview-close" onclick="closePreview()">✕</button>
+            <div id="preview-content"></div>
+            <div id="preview-toolbar">
+              <a id="preview-download" href="#" download>下载原文件</a>
+              <a id="preview-open" href="#" target="_blank">新窗口打开</a>
             </div>
           </div>
 
@@ -299,6 +453,11 @@ export default {
               if (!el) return;
               el.textContent = text;
               el.style.color = color || '#9ca3af';
+            }
+
+            function setUploadStatus(text) {
+              const el = document.getElementById('upload-status');
+              if (el) el.textContent = text;
             }
 
             async function verifyLogin() {
@@ -369,18 +528,58 @@ export default {
 
               ws.onmessage = (e) => {
                 let data;
-                try { data = JSON.parse(e.data); } catch { data = { text: e.data, name: '' }; }
+                try { data = JSON.parse(e.data); } catch { data = { type: "text", text: e.data, name: '' }; }
+
                 const d = document.createElement('div');
                 d.className = 'msg';
+
                 if (data.name) {
                   const n = document.createElement('span');
                   n.className = 'name';
                   n.textContent = data.name + ':';
                   d.appendChild(n);
                 }
-                const t = document.createElement('span');
-                t.textContent = data.text;
-                d.appendChild(t);
+
+                if (data.type === "file") {
+                  const isImage = data.fileType && data.fileType.startsWith("image/");
+                  const isPdf = data.fileType === "application/pdf";
+                  const fileUrl = '/api/file/' + encodeURIComponent(data.fileId);
+
+                  if (isImage) {
+                    const img = document.createElement('img');
+                    img.src = fileUrl;
+                    img.alt = data.fileName || '图片';
+                    img.loading = 'lazy';
+                    img.onclick = () => openPreview('image', fileUrl, data.fileName);
+                    d.appendChild(img);
+                  } else if (isPdf) {
+                    // PDF 内联 iframe 预览
+                    const iframe = document.createElement('iframe');
+                    iframe.className = 'pdf-preview';
+                    iframe.src = fileUrl;
+                    iframe.title = data.fileName || 'PDF';
+                    d.appendChild(iframe);
+                    // 加一个"放大预览"链接
+                    const a = document.createElement('a');
+                    a.className = 'file-link';
+                    a.href = '#';
+                    a.textContent = '🔍 全屏预览 / 下载';
+                    a.onclick = (ev) => { ev.preventDefault(); openPreview('pdf', fileUrl, data.fileName); };
+                    d.appendChild(a);
+                  } else {
+                    const a = document.createElement('a');
+                    a.className = 'file-link';
+                    a.href = fileUrl;
+                    a.target = '_blank';
+                    a.textContent = '📄 ' + (data.fileName || '文件');
+                    d.appendChild(a);
+                  }
+                } else {
+                  const t = document.createElement('span');
+                  t.textContent = data.text;
+                  d.appendChild(t);
+                }
+
                 messages.appendChild(d);
                 messages.scrollTop = messages.scrollHeight;
               };
@@ -399,16 +598,14 @@ export default {
                 scheduleReconnect();
               };
 
-              ws.onerror = () => {
-                // 交给 onclose 统一处理
-              };
+              ws.onerror = () => {};
             }
 
             function scheduleReconnect() {
               if (manualClose) return;
               reconnectAttempts++;
               const delay = Math.min(1000 * Math.pow(2, reconnectAttempts - 1), MAX_RECONNECT_DELAY);
-              setStatus(`连接断开，${Math.round(delay / 1000)} 秒后重连（第 ${reconnectAttempts} 次）`, "#f59e0b");
+              setStatus(\`连接断开，\${Math.round(delay / 1000)} 秒后重连（第 \${reconnectAttempts} 次）\`, "#f59e0b");
               reconnectTimer = setTimeout(() => {
                 if (!manualClose) connect();
               }, delay);
@@ -424,7 +621,6 @@ export default {
                 const data = await res.json();
                 return res.ok && data.valid === true;
               } catch {
-                // 探测请求本身失败（断网）→ 认为 token 可能还有效，允许重试
                 return true;
               }
             }
@@ -436,6 +632,93 @@ export default {
                 input.value = '';
               }
             }
+
+            async function handleFileSelect(e) {
+              const file = e.target.files[0];
+              e.target.value = '';
+              if (!file) return;
+
+              setUploadStatus("上传中...");
+
+              const formData = new FormData();
+              formData.append("file", file);
+
+              try {
+                const res = await fetch('/api/upload', {
+                  method: 'POST',
+                  headers: {
+                    'x-auth-token': window.myToken,
+                    'x-user-email': window.myEmail,
+                  },
+                  body: formData,
+                });
+                const data = await res.json();
+
+                if (!data.success) {
+                  setUploadStatus("");
+                  alert(data.msg || "上传失败");
+                  return;
+                }
+
+                setUploadStatus("");
+
+                if (ws && ws.readyState === WebSocket.OPEN) {
+                  ws.send(JSON.stringify({
+                    type: "file",
+                    fileId: data.fileId,
+                    fileName: data.fileName,
+                    fileType: data.fileType,
+                    fileSize: data.fileSize,
+                  }));
+                } else {
+                  alert("连接已断开，无法发送文件");
+                }
+              } catch (err) {
+                setUploadStatus("");
+                alert("上传失败：网络错误");
+              }
+            }
+
+            /* ===== 全屏预览 ===== */
+            function openPreview(kind, url, fileName) {
+              const overlay = document.getElementById('preview-overlay');
+              const content = document.getElementById('preview-content');
+              content.innerHTML = '';
+
+              if (kind === 'image') {
+                const img = document.createElement('img');
+                img.src = url;
+                img.alt = fileName || '图片';
+                content.appendChild(img);
+              } else if (kind === 'pdf') {
+                const iframe = document.createElement('iframe');
+                iframe.src = url;
+                iframe.title = fileName || 'PDF';
+                content.appendChild(iframe);
+              }
+
+              document.getElementById('preview-download').href = url;
+              document.getElementById('preview-download').setAttribute('download', fileName || '');
+              document.getElementById('preview-open').href = url;
+
+              overlay.classList.add('show');
+            }
+
+            function closePreview() {
+              const overlay = document.getElementById('preview-overlay');
+              overlay.classList.remove('show');
+              document.getElementById('preview-content').innerHTML = '';
+            }
+
+            // ESC 关闭预览
+            document.addEventListener('keydown', (e) => {
+              if (e.key === 'Escape') closePreview();
+            });
+
+            // 点击遮罩空白处关闭
+            document.getElementById('preview-overlay').addEventListener('click', (e) => {
+              if (e.target.id === 'preview-overlay') closePreview();
+            });
 
             document.getElementById('chat-input').addEventListener("keypress", (e) => {
               if (e.key === "Enter") sendMsg();
