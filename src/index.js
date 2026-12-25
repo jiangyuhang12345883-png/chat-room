@@ -18,7 +18,7 @@ const ALLOWED_MIME_TYPES = {
 };
 
 // ⚠️ 6. 单文件大小上限（字节），10MB
-const MAX_FILE_SIZE = 10 * 1024 * 1024;
+const MAX_FILE_SIZE = 100 * 1024 * 1024;
 
 // ⚠️ 7. D1 分片大小：900KB（D1 单值上限 2MB，留余量）
 const CHUNK_SIZE = 900 * 1024;
